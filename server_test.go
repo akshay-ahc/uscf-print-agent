@@ -156,3 +156,33 @@ func TestPairingCodeExpires(t *testing.T) {
 		t.Fatal("an expired code must not pair")
 	}
 }
+
+type preparingSpooler struct {
+	fakeSpooler
+	prepared []PrintJob
+}
+
+func (p *preparingSpooler) Prepare(job PrintJob) (bool, error) {
+	p.prepared = append(p.prepared, job)
+	return true, nil
+}
+
+func TestPrepareNeedsTheTokenAndPrintsNothing(t *testing.T) {
+	srv, plain, ts := newTestServer(t)
+	srv.cfg.Token = "tok"
+	body := map[string]any{"printer": "Zebra_ZD421", "format": "PDF", "data": base64.StdEncoding.EncodeToString([]byte("%PDF"))}
+	// A computer that cannot prepare says so, and nothing prints.
+	res, out := do(t, ts, "POST", "/v1/prepare", portal, "tok", body)
+	if res.StatusCode != 200 || out["prepared"] != false || len(plain.jobs) != 0 {
+		t.Fatalf("prepare without support: %d %v jobs=%d", res.StatusCode, out, len(plain.jobs))
+	}
+	sp := &preparingSpooler{}
+	srv.spooler = sp
+	if res, _ = do(t, ts, "POST", "/v1/prepare", portal, "wrong", body); res.StatusCode != http.StatusUnauthorized || len(sp.prepared) != 0 {
+		t.Fatalf("prepare must need the token, got %d", res.StatusCode)
+	}
+	res, out = do(t, ts, "POST", "/v1/prepare", portal, "tok", body)
+	if res.StatusCode != 200 || out["prepared"] != true || len(sp.prepared) != 1 || len(sp.jobs) != 0 {
+		t.Fatalf("prepare: %d %v prepared=%d printed=%d", res.StatusCode, out, len(sp.prepared), len(sp.jobs))
+	}
+}

@@ -17,6 +17,7 @@ import (
 //
 //	GET  /v1/status  -> version, paired, printers           (no auth)
 //	POST /v1/pair    -> { code } -> { token }               (single-use code from the tray)
+//	POST /v1/prepare -> same body as print: gets the label ready, prints nothing
 //	POST /v1/print   -> { printer, format, data(base64) }   (Authorization: Bearer <token>)
 //
 // Only the configured portal origins pass CORS, so another website open in the
@@ -42,6 +43,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/pair", s.handlePair)
 	mux.HandleFunc("/v1/print", s.handlePrint)
+	mux.HandleFunc("/v1/prepare", s.handlePrepare)
 	mux.HandleFunc("/v1/quit", s.handleQuit)
 	return s.cors(mux)
 }
@@ -145,14 +147,15 @@ func (s *Server) authorized(r *http.Request) bool {
 	return tokenMatches(s.cfg.Token, strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")))
 }
 
-func (s *Server) handlePrint(w http.ResponseWriter, r *http.Request) {
+// readJob checks a print or prepare request; false when it has already answered.
+func (s *Server) readJob(w http.ResponseWriter, r *http.Request) (job PrintJob, ok bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+		return job, false
 	}
 	if !s.authorized(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "this computer is not paired with the station; pair it from the printer icon"})
-		return
+		return job, false
 	}
 	var body struct {
 		Printer string `json:"printer"`
@@ -161,27 +164,57 @@ func (s *Server) handlePrint(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLabelBytes*4/3+4096)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad print request"})
-		return
+		return job, false
 	}
 	body.Format = strings.ToUpper(strings.TrimSpace(body.Format))
 	if !validFormat(body.Format) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": errBadFormat.Error()})
-		return
+		return job, false
 	}
 	if strings.TrimSpace(body.Printer) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "choose a printer first"})
-		return
+		return job, false
 	}
 	data, err := base64.StdEncoding.DecodeString(body.Data)
 	if err != nil || len(data) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "the label data is empty or not base64"})
-		return
+		return job, false
 	}
 	if len(data) > maxLabelBytes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "the label is too large to print"})
+		return job, false
+	}
+	return PrintJob{Printer: body.Printer, Format: body.Format, Data: data}, true
+}
+
+// handlePrepare gets a label ready while the packer is still busy with the
+// box. Nothing is printed, and a failure costs nothing: printing still works.
+func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
+	job, ok := s.readJob(w, r)
+	if !ok {
 		return
 	}
-	jobID, err := s.spooler.Print(PrintJob{Printer: body.Printer, Format: body.Format, Data: data})
+	p, can := s.spooler.(Preparer)
+	if !can {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "prepared": false})
+		return
+	}
+	prepared, err := p.Prepare(job)
+	if err != nil {
+		log.Printf("prepare label: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "prepared": prepared})
+}
+
+func (s *Server) handlePrint(w http.ResponseWriter, r *http.Request) {
+	job, ok := s.readJob(w, r)
+	if !ok {
+		return
+	}
+	started := time.Now()
+	jobID, err := s.spooler.Print(job)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, errNoPrinter) || errors.Is(err, errBadFormat) {
@@ -190,7 +223,7 @@ func (s *Server) handlePrint(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	log.Printf("printed %s label (%d bytes) on %q, job %s", body.Format, len(data), body.Printer, jobID)
+	log.Printf("printed %s label (%d bytes) on %q in %.1fs, job %s", job.Format, len(job.Data), job.Printer, time.Since(started).Seconds(), jobID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job_id": jobID})
 }
 

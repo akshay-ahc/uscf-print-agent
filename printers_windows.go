@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,8 @@ import (
 type winSpooler struct{}
 
 func newSpooler() Spooler { return winSpooler{} }
+
+var worker pdfWorker
 
 var (
 	winspool              = windows.NewLazySystemDLL("winspool.drv")
@@ -122,6 +126,29 @@ func defaultPrinterName() string {
 	return windows.UTF16ToString(buf)
 }
 
+// Prepare draws a PDF label ahead of time, so Print only has to send it. ZPL needs no preparing.
+func (s winSpooler) Prepare(job PrintJob) (bool, error) {
+	if job.Format != "PDF" {
+		return false, nil
+	}
+	printers, err := s.ListPrinters()
+	if err != nil {
+		return false, err
+	}
+	p, found := kindOf(printers, job.Printer)
+	if !found {
+		return false, errNoPrinter
+	}
+	if p.Kind == "raw" {
+		return false, errRawQueuePDF
+	}
+	go cleanOldLabels(filepath.Join(os.TempDir(), "uscf-print-agent"))
+	if _, err := worker.do("prepare", job.Printer, job.Data, p.Kind == "label"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s winSpooler) Print(job PrintJob) (string, error) {
 	if !validFormat(job.Format) {
 		return "", errBadFormat
@@ -143,6 +170,17 @@ func (s winSpooler) Print(job PrintJob) (string, error) {
 	if p.Kind == "raw" {
 		return "", errRawQueuePDF
 	}
+	ready, err := worker.do("print", job.Printer, job.Data, p.Kind == "label")
+	if err == nil {
+		if ready {
+			return "pdf (was ready)", nil
+		}
+		return "pdf", nil
+	}
+	if !errors.Is(err, errNotSent) {
+		return "", err
+	}
+	log.Printf("print helper: %v; printing the slow way", err)
 	return printPDF(job.Printer, job.Data, p.Kind == "label")
 }
 

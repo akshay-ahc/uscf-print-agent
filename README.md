@@ -8,6 +8,7 @@ silently, with nothing leaving the PC and no third-party service.
 Shipping Station page (HTTPS)  →  http://127.0.0.1:17870  (this agent)
   GET  /v1/status   { version, paired, printers: [{ name, default, state }] }
   POST /v1/pair     { code } → { token }        one-time, code from the tray icon
+  POST /v1/prepare  same body as print → { ok, prepared }   gets a label ready, prints nothing
   POST /v1/print    { printer, format: PDF|ZPL, data: base64 } → { ok, job_id }
                     Authorization: Bearer <token>
 ```
@@ -19,8 +20,13 @@ Shipping Station page (HTTPS)  →  http://127.0.0.1:17870  (this agent)
   print. "New pairing code" in the tray forgets the old token.
 - PDF prints silently on any printer: on macOS through CUPS, on Windows with
   Windows' own PDF engine (no Adobe Reader or other PDF program needed). On a
-  label printer it is fitted to a 4x6 label; on a page printer it prints at
+  label printer it is fitted to the label size set in the printer's own settings
+  (4 inches wide, 6 to 6.75 long; otherwise 4x6); on a page printer it prints at
   its real 4x6 size.
+- On Windows one hidden PowerShell helper stays open for PDF labels. `/v1/prepare`
+  has it draw a label ahead of time, so `/v1/print` with the same file and printer
+  only has to send it. If the helper fails before anything reached the printer,
+  the label prints the slower way, one process per label.
 - ZPL (the station's optional fast mode) goes to the printer as raw bytes, so
   only Zebra-type printers take it.
 - `/v1/status` reports each printer's driver (or make and model), its kind

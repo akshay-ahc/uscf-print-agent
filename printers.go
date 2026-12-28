@@ -65,6 +65,7 @@ type PrintJob struct {
 }
 
 // Spooler is the OS-specific part: see printers_darwin.go and printers_windows.go.
+// It may also be a Preparer.
 type Spooler interface {
 	ListPrinters() ([]Printer, error)
 	Print(job PrintJob) (jobID string, err error)
@@ -78,3 +79,9 @@ var (
 )
 
 func validFormat(f string) bool { return f == "PDF" || f == "ZPL" }
+
+// Preparer is a Spooler that can get a label ready before it is wanted, so
+// printing it later is quick. prepared is false when there is nothing to do.
+type Preparer interface {
+	Prepare(job PrintJob) (prepared bool, err error)
+}
